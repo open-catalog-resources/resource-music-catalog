@@ -4,7 +4,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [verify, publish]
+        options: [verify, publish, publish-staged]
         default: verify
       snapshot:
         description: Official MusicBrainz JSON snapshot identifier
@@ -14,6 +14,14 @@ on:
         description: Unique catalogue revision (YYYYMMDD-HHMMSS)
         type: string
         default: '20261222-000001'
+      staged_sha256:
+        description: Verified SHA256 of a locally extracted input snapshot
+        type: string
+        required: false
+      staged_stats_sha256:
+        description: Verified SHA256 of the extraction statistics
+        type: string
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -48,8 +56,25 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]{8}-[0-9]{6}$ ]]
           bash tools/download_snapshot.sh "$SNAPSHOT"
           python3 tools/extract_catalogue.py input/release-group.tar.xz input/current.tsv.gz --snapshot "$SNAPSHOT" --statistics input/statistics.json
+      - name: Recover verified private staging input
+        if: inputs.mode == 'publish-staged'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT_SHA: ${{ inputs.staged_sha256 }}
+          STATS_SHA: ${{ inputs.staged_stats_sha256 }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]{8}-[0-9]{6}$ ]]
+          [[ "$SNAPSHOT_SHA" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$STATS_SHA" =~ ^[a-f0-9]{64}$ ]]
+          tag="staging-$VERSION"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' | grep -x true
+          mkdir -p input
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern current.tsv.gz --pattern statistics.json --dir input
+          printf '%s  %s\n%s  %s\n' "$SNAPSHOT_SHA" input/current.tsv.gz "$STATS_SHA" input/statistics.json | sha256sum --check -
       - name: Build full genre packages and incremental deltas
-        if: inputs.mode == 'publish'
+        if: inputs.mode == 'publish' || inputs.mode == 'publish-staged'
         env:
           SNAPSHOT: ${{ inputs.snapshot }}
           VERSION: ${{ inputs.version }}
@@ -75,7 +100,15 @@ jobs:
           fi
           python3 tools/build_modules.py input/current.tsv.gz dist --version "$VERSION" --published "$(date -u +%F)" --repository "$GITHUB_REPOSITORY" --source-snapshot "$SNAPSHOT" --statistics input/statistics.json "${previous[@]}"
       - name: Publish with repository-scoped bot token
-        if: inputs.mode == 'publish'
+        if: inputs.mode == 'publish' || inputs.mode == 'publish-staged'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/publish.py dist
+      - name: Remove private staging input after verified publication
+        if: success() && inputs.mode == 'publish-staged'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]{8}-[0-9]{6}$ ]]
+          gh release delete "staging-$VERSION" --repo "$GITHUB_REPOSITORY" --yes
