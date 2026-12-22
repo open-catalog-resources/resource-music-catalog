@@ -1,0 +1,81 @@
+name: Catalogue generation
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [verify, publish]
+        default: verify
+      snapshot:
+        description: Official MusicBrainz JSON snapshot identifier
+        type: string
+        default: '20261219-001001'
+      version:
+        description: Unique catalogue revision (YYYYMMDD-HHMMSS)
+        type: string
+        default: '20261222-000001'
+permissions:
+  contents: read
+concurrency:
+  group: catalogue-release
+  cancel-in-progress: false
+jobs:
+  catalogue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Local regression tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Verify draft release capability and bot identity
+        if: inputs.mode == 'verify'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/probe.py fixture
+          python3 tools/publish.py fixture/release --probe
+      - name: Fetch and verify official data
+        if: inputs.mode == 'publish'
+        env:
+          SNAPSHOT: ${{ inputs.snapshot }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]{8}-[0-9]{6}$ ]]
+          bash tools/download_snapshot.sh "$SNAPSHOT"
+          python3 tools/extract_catalogue.py input/release-group.tar.xz input/current.tsv.gz --snapshot "$SNAPSHOT" --statistics input/statistics.json
+      - name: Build full genre packages and incremental deltas
+        if: inputs.mode == 'publish'
+        env:
+          SNAPSHOT: ${{ inputs.snapshot }}
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous=()
+          # A previous real release is required for deltas. First publication has full packages only.
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 20 --json tagName --jq '[.[] | select(.tagName | startswith("catalogue-"))][0].tagName // ""')
+          if [[ -n "$tag" ]]; then
+            mkdir -p previous
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern catalogue.json --pattern snapshot.tsv.gz --dir previous
+            python3 - <<'PY'
+          import json, pathlib, hashlib
+          p = pathlib.Path('previous')
+          manifest = json.loads((p / 'catalogue.json').read_text())
+          with (p / 'snapshot.tsv.gz').open('rb') as stream:
+              assert hashlib.file_digest(stream, 'sha256').hexdigest() == manifest['snapshot']['sha256']
+          assert (p / 'snapshot.tsv.gz').stat().st_size == manifest['snapshot']['bytes']
+          PY
+            previous=(--previous previous/snapshot.tsv.gz --previous-version "${tag#catalogue-}")
+          fi
+          python3 tools/build_modules.py input/current.tsv.gz dist --version "$VERSION" --published "$(date -u +%F)" --repository "$GITHUB_REPOSITORY" --source-snapshot "$SNAPSHOT" --statistics input/statistics.json "${previous[@]}"
+      - name: Publish with repository-scoped bot token
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/publish.py dist
