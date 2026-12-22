@@ -1,5 +1,7 @@
 name: Catalogue generation
 on:
+  push:
+    paths: ['publication-request.json']
   workflow_dispatch:
     inputs:
       mode:
@@ -96,11 +98,26 @@ jobs:
               assert hashlib.file_digest(stream, 'sha256').hexdigest() == manifest['snapshot']['sha256']
           assert (p / 'snapshot.tsv.gz').stat().st_size == manifest['snapshot']['bytes']
           PY
-            previous=(--previous previous/snapshot.tsv.gz --previous-version "${tag#catalogue-}")
+            previous_revision=$(python3 -c 'import json; x=json.load(open("previous/catalogue.json")); print(x["packages"][0]["version"])')
+            previous=(--previous previous/snapshot.tsv.gz --previous-version "$previous_revision")
           fi
           python3 tools/build_modules.py input/current.tsv.gz dist --version "$VERSION" --published "$(date -u +%F)" --repository "$GITHUB_REPOSITORY" --source-snapshot "$SNAPSHOT" --statistics input/statistics.json "${previous[@]}"
-      - name: Publish with repository-scoped bot token
+      - name: Add prebuilt SQLite packs for new revisions
         if: inputs.mode == 'publish' || inputs.mode == 'publish-staged'
+        run: python3 tools/sqlite_packs.py dist
+      - name: Regenerate SQLite assets from existing verified release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          read -r BASE VERSION <<< "$(python3 -c 'import json; x=json.load(open("publication-request.json")); print(x["base"],x["version"])')"
+          [[ "$BASE" =~ ^[0-9]{8}-[0-9]{6}$ && "$VERSION" =~ ^[0-9]{8}-[0-9]{6}$ ]]
+          gh release download "catalogue-$BASE" --repo "$GITHUB_REPOSITORY" --dir dist
+          python3 tools/verify_catalogue.py dist
+          python3 tools/sqlite_packs.py dist --release-version "$VERSION"
+      - name: Publish with repository-scoped bot token
+        if: github.event_name == 'push' || inputs.mode == 'publish' || inputs.mode == 'publish-staged'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/publish.py dist

@@ -42,6 +42,23 @@ def fixture(directory, version, groups, previous=None):
 
 
 class CatalogueTest(unittest.TestCase):
+    def test_prebuilt_schema_and_legacy_revision(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as working:
+            root=Path(working)
+            release,_=fixture(root/'first','20261219-001001',[group(1,'Kind of Blue',['jazz','blues'])])
+            subprocess.run([sys.executable, ROOT/'tools/sqlite_packs.py',release,'--release-version','20261222-000002'],check=True)
+            subprocess.run([sys.executable, ROOT/'tools/verify_catalogue.py',release],check=True)
+            manifest=json.loads((release/'catalogue.json').read_text())
+            jazz=next(m for m in manifest['packages'] if m['id']=='jazz')
+            self.assertEqual(jazz['version'],'20261219-001001')
+            self.assertEqual(jazz['sqlite']['operations'],1)
+            dbfile=root/'jazz.db'
+            dbfile.write_bytes(gzip.decompress((release/jazz['sqlite']['file']).read_bytes()))
+            with sqlite3.connect(dbfile) as db:
+                self.assertEqual(db.execute("SELECT title FROM albums WHERE rowid IN (SELECT rowid FROM album_search WHERE album_search MATCH 'kind*')").fetchall(),[('Kind of Blue',)])
+                self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(),('ok',))
+
     def test_complete_genres_and_incremental_updates(self):
         with tempfile.TemporaryDirectory() as working:
             root = Path(working)

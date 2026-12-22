@@ -49,6 +49,25 @@ def verify(directory):
                     if hashlib.file_digest(stream, 'sha256').hexdigest() != entry['sha256']:
                         raise ValueError('Incorrect ZIP payload')
         files.add(archive.name)
+        if 'sqlite' in module:
+            packed = module['sqlite']
+            path = check_file(directory, packed)
+            import sqlite3, tempfile, shutil
+            with tempfile.TemporaryDirectory() as temp:
+                target = Path(temp) / 'pack.db'
+                with gzip.open(path, 'rb') as stream, target.open('wb') as output:
+                    shutil.copyfileobj(stream, output, 1024*1024)
+                if target.stat().st_size != packed['installedBytes']:
+                    raise ValueError('Incorrect SQLite size')
+                with target.open('rb') as stream:
+                    if hashlib.file_digest(stream, 'sha256').hexdigest() != packed['installedSha256']:
+                        raise ValueError('Incorrect SQLite checksum')
+                with sqlite3.connect(f'file:{target}?mode=ro', uri=True) as db:
+                    assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
+                    assert dict(db.execute('SELECT name,value FROM pack_meta')) == {'module':module['id'],'version':module['version'],'albums':str(module['albums']),'format':'sqlite-fts4-v1'}
+                    assert db.execute('SELECT count(*) FROM albums').fetchone()[0] == module['albums']
+                    assert db.execute('SELECT count(*) FROM album_search').fetchone()[0] == module['albums']
+            files.add(path.name)
         counts[module['id']] = module['albums']
     snapshot = check_file(directory, manifest['snapshot'])
     with gzip.open(snapshot, 'rb') as stream:
